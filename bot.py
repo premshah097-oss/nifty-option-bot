@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from SmartApi import SmartConnect
 
 # ==========================================
-# 🔐 1. SECURE KEYS (Loaded Automatically from GitHub Secrets)
+# 🔐 1. SECURE KEYS (From GitHub Secrets)
 # ==========================================
 API_KEY = os.getenv("API_KEY")
 CLIENT_ID = os.getenv("CLIENT_ID")
@@ -25,9 +25,6 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 STARTING_CAPITAL = 25000.0
 LOT_SIZE = 65
 BROKERAGE = 60.0
-
-# False = 3:20 PM Intraday Auto-Exit (Recommended for Cheap OTM)
-# True  = Hold trade overnight & resume next morning at 9:15 AM
 ALLOW_CARRY_FORWARD = False
 
 CSV_FILE = "trades_history.csv"
@@ -108,9 +105,16 @@ def run_auto_bot():
     wallet = init_database()
     now = get_ist_now()
 
-    while now.hour == 9 and now.minute < 15:
-        time.sleep(15)
+    # Wait until 9:15 AM IST if started early (e.g. at 8:55 AM)
+    while (now.hour < 9) or (now.hour == 9 and now.minute < 15):
+        print(f"[{now.strftime('%H:%M:%S')}] Waiting for 9:15 AM Market Open...")
+        time.sleep(20)
         now = get_ist_now()
+
+    # If GitHub started the job after 3:30 PM, exit cleanly with notice
+    if (now.hour == 15 and now.minute >= 30) or now.hour > 15:
+        send_telegram(f"⚠️ <b>GitHub Server Delay Notice:</b> Bot was triggered at {now.strftime('%H:%M:%S')} IST (after market close).")
+        return
 
     obj = connect_angel()
     if not obj:
@@ -120,14 +124,18 @@ def run_auto_bot():
     active_trade = load_carried_trade()
     trades_today = 0
     today_pnl = 0.0
-    spot_history = []
-    prev_ce_oi, prev_pe_oi = None, None
+
+    # Rolling 15-minute memory (20 ticks of 30s = 10 mins)
+    spot_window = []
+    ce_oi_window = []
+    pe_oi_window = []
+    last_heartbeat_hour = now.hour
 
     carry_msg = f"\n🔄 <b>Resumed Carried Trade:</b> {active_trade['symbol']} (Entry: ₹{active_trade['entry']})" if active_trade else ""
     send_telegram(
-        f"🌅 <b>9:15 AM AUTO-BOT STARTED!</b>\n"
-        f"📅 Expiry: {exp_str}\n"
-        f"💰 Wallet Balance: <b>₹{wallet:,.2f}</b>{carry_msg}"
+        f"🌅 <b>AUTO-BOT STARTED @ {now.strftime('%H:%M:%S')} IST!</b>\n"
+        f"📅 Nifty Expiry: {exp_str}\n"
+        f"💰 Virtual Wallet: <b>₹{wallet:,.2f}</b>{carry_msg}"
     )
 
     while True:
@@ -148,7 +156,6 @@ def run_auto_bot():
         try:
             spot_res = obj.ltpData("NSE", "Nifty 50", "99926000")
             spot_ltp = float(spot_res['data']['ltp'])
-            spot_history.append(spot_ltp)
 
             atm_strike = round(spot_ltp / 50) * 50
             otm_ce_strike = atm_strike + 100
@@ -168,12 +175,25 @@ def run_auto_bot():
             otm_ce_ltp = float(token_map[otm_ce_row['token']]['ltp'])
             otm_pe_ltp = float(token_map[otm_pe_row['token']]['ltp'])
 
+            pcr = round(pe_oi / ce_oi, 2) if ce_oi > 0 else 1.0
+
+            # Hourly Heartbeat on Telegram so you know bot is running live!
+            if now.hour != last_heartbeat_hour:
+                last_heartbeat_hour = now.hour
+                status_txt = f"In Trade ({active_trade['symbol']})" if active_trade else "Scanning for Breakout"
+                send_telegram(
+                    f"💓 <b>Hourly Radar Status ({now.strftime('%H:%M')} IST)</b>\n"
+                    f"Nifty Spot: <b>{spot_ltp}</b> | ATM PCR: <b>{pcr}</b>\n"
+                    f"Status: {status_txt} | Trades Today: {trades_today}"
+                )
+
             # 1. MANAGE ACTIVE TRADE
             if active_trade:
                 curr_res = obj.ltpData("NFO", active_trade['symbol'], active_trade['token'])
                 curr_ltp = float(curr_res['data']['ltp'])
 
-                if curr_ltp >= active_trade['entry'] * 1.8 and active_trade['sl'] < active_trade['entry']:
+                # Move SL to Cost at +60% gain
+                if curr_ltp >= active_trade['entry'] * 1.6 and active_trade['sl'] < active_trade['entry']:
                     active_trade['sl'] = active_trade['entry']
                     save_carried_trade(active_trade)
                     send_telegram(f"🔒 <b>Trailing SL moved to Cost</b> for {active_trade['symbol']} @ ₹{active_trade['entry']}")
@@ -215,39 +235,58 @@ def run_auto_bot():
                     )
                     active_trade = None
                     save_carried_trade(None)
+                    spot_window.clear() # Reset window after trade closes so it waits for a fresh setup
 
             # 2. SCAN FOR NEW OTM BIG-MOVE SIGNAL (Before 3:00 PM)
-            elif prev_ce_oi is not None and len(spot_history) > 3 and now.hour < 15:
-                rec_high = max(spot_history[:-1])
-                rec_low = min(spot_history[:-1])
+            elif len(spot_window) >= 8 and now.hour < 15:
+                # Compare against rolling 10-minute High/Low (last 20 ticks)
+                rolling_high = max(spot_window)
+                rolling_low = min(spot_window)
+                old_ce_oi = ce_oi_window[0]
+                old_pe_oi = pe_oi_window[0]
 
-                if spot_ltp > rec_high and ce_oi < prev_ce_oi and pe_oi > prev_pe_oi:
+                # Bullish Setup: Spot breaks 10-min rolling high + (Call OI unwinding OR Put OI rising OR PCR >= 0.95)
+                bullish_oi_support = (ce_oi < old_ce_oi) or (pe_oi > old_pe_oi) or (pcr >= 1.0)
+                # Bearish Setup: Spot breaks 10-min rolling low + (Put OI unwinding OR Call OI rising OR PCR <= 1.05)
+                bearish_oi_support = (pe_oi < old_pe_oi) or (ce_oi > old_ce_oi) or (pcr <= 1.0)
+
+                if spot_ltp > rolling_high and bullish_oi_support and otm_ce_ltp >= 5.0:
                     active_trade = {
                         "signal": "BUY_CE", "symbol": otm_ce_row['symbol'], "token": otm_ce_row['token'],
                         "entry_time": now.strftime("%H:%M:%S"), "entry": otm_ce_ltp,
-                        "sl": round(otm_ce_ltp * 0.65, 1), "target": round(otm_ce_ltp * 2.5, 1)
+                        "sl": round(otm_ce_ltp * 0.65, 1), "target": round(otm_ce_ltp * 2.2, 1)
                     }
                     save_carried_trade(active_trade)
                     send_telegram(
-                        f"🚀 <b>OTM GAMMA BLAST (BUY CE)</b>\n"
+                        f"🚀 <b>OTM BREAKOUT SIGNAL (BUY CE)</b>\n"
+                        f"Spot broke 10-min High ({rolling_high}) ➔ <b>{spot_ltp}</b> | PCR: {pcr}\n"
                         f"📌 Contract: <b>{active_trade['symbol']}</b>\n"
                         f"💵 Entry: ₹{otm_ce_ltp} | 🛑 SL: ₹{active_trade['sl']} | 🎯 Target: ₹{active_trade['target']}"
                     )
 
-                elif spot_ltp < rec_low and pe_oi < prev_pe_oi and ce_oi > prev_ce_oi:
+                elif spot_ltp < rolling_low and bearish_oi_support and otm_pe_ltp >= 5.0:
                     active_trade = {
                         "signal": "BUY_PE", "symbol": otm_pe_row['symbol'], "token": otm_pe_row['token'],
                         "entry_time": now.strftime("%H:%M:%S"), "entry": otm_pe_ltp,
-                        "sl": round(otm_pe_ltp * 0.65, 1), "target": round(otm_pe_ltp * 2.5, 1)
+                        "sl": round(otm_pe_ltp * 0.65, 1), "target": round(otm_pe_ltp * 2.2, 1)
                     }
                     save_carried_trade(active_trade)
                     send_telegram(
-                        f"🚀 <b>OTM GAMMA BLAST (BUY PE)</b>\n"
+                        f"🚀 <b>OTM BREAKDOWN SIGNAL (BUY PE)</b>\n"
+                        f"Spot broke 10-min Low ({rolling_low}) ➔ <b>{spot_ltp}</b> | PCR: {pcr}\n"
                         f"📌 Contract: <b>{active_trade['symbol']}</b>\n"
                         f"💵 Entry: ₹{otm_pe_ltp} | 🛑 SL: ₹{active_trade['sl']} | 🎯 Target: ₹{active_trade['target']}"
                     )
 
-            prev_ce_oi, prev_pe_oi = ce_oi, pe_oi
+            # Maintain Rolling 10-Minute Window (Max 20 ticks of 30s)
+            spot_window.append(spot_ltp)
+            ce_oi_window.append(ce_oi)
+            pe_oi_window.append(pe_oi)
+            if len(spot_window) > 20:
+                spot_window.pop(0)
+                ce_oi_window.pop(0)
+                pe_oi_window.pop(0)
+
             time.sleep(30)
 
         except Exception as e:
