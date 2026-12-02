@@ -2,9 +2,14 @@ name: Auto Nifty Option Bot
 
 on:
   schedule:
-    # Runs at 3:40 AM UTC = 9:10 AM IST (Monday to Friday)
-    - cron: '40 3 * * 1-5'
+    # 3:22 AM UTC = 8:52 AM IST (Off-peak minute so GitHub starts it instantly without delay!)
+    - cron: '22 3 * * 1-5'
   workflow_dispatch:
+
+# Prevents duplicate bots from running at the same time
+concurrency:
+  group: nifty-bot-daily
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -12,7 +17,7 @@ permissions:
 jobs:
   run-bot:
     runs-on: ubuntu-latest
-    timeout-minutes: 395
+    timeout-minutes: 420 # 7 Hours (8:52 AM to 3:52 PM IST)
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -40,6 +45,7 @@ jobs:
         run: |
           git config --global user.name "AutoTradeBot"
           git config --global user.email "bot@github.com"
+          git pull --rebase origin main || true
           touch trades_history.csv open_position.json
           git add trades_history.csv open_position.json
           git diff --staged --quiet || git commit -m "Auto-save daily paper trades"
