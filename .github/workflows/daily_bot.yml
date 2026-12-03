@@ -2,8 +2,12 @@ name: Auto Nifty Option Bot
 
 on:
   schedule:
-    # 3:22 AM UTC = 8:52 AM IST (Off-peak minute so GitHub starts it instantly without delay!)
-    - cron: '22 3 * * 1-5'
+      # 4 Automatic Morning Triggers (If one is delayed by GitHub, the next one catches it!)
+    # Concurrency lock below ensures ONLY ONE bot runs at a time!
+    - cron: '22 3 * * 1-5'  # 8:52 AM IST
+    - cron: '42 3 * * 1-5'  # 9:12 AM IST
+    - cron: '55 3 * * 1-5'  # 9:25 AM IST
+    - cron: '15 4 * * 1-5'  # 9:45 AM IST
   workflow_dispatch:
 
 # Prevents duplicate bots from running at the same time
